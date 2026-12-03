@@ -7,7 +7,7 @@
       -> Rogers/Bandfield TES-based atmospheric correction (themis_atm_correct.dv): TES footprint
          query + per-footprint transmittances (themis_correct)
       -> [default --atm-mode regional] E for every pixel (themis_emissivity_full.dv), then
-         surf = E / T(row), T = median footprint transmittance within a 3 deg latitude window
+         surf = E / T(row), T = median footprint transmittance within a 1 deg latitude window
          (regional_atm.py; per-footprint result kept as surf_footprint)
       -> QA (coverage, emissivity ranges) -> georef sidecar -> cleanup
     Every step is checked; nothing falls back silently. Each scene gets a
@@ -45,6 +45,7 @@ from pathlib import Path
 import numpy as np
 
 PIPELINE_VERSION = "2.1.1"          # 2.1: regional-atmosphere correction (regional_atm.py) by default
+ATM_HEIGHT_KM = 1 / 0.03                # regional_atm height term (P2h, 2026-12-02); 0 = row-only, as before
 # 2026-11-24: partial-band and TES-outage fixes kept at 2.1.1. Nothing changes for 10-band scenes, so ok
 # scenes are not reprocessed; runs with the fixes show the steps band_check and pad_bands in their manifests.
 # 2026-11-25: an empty TES result is checked against the ASU database (tes_db_error); a database fault fails
@@ -351,13 +352,22 @@ def runbook_env(env: dict) -> dict:
 ASU_LIBRARY_SOURCE = 'source("/themis/lib/dav_lib/library/library_mars.dvrc")'
 
 
-def runbook_script(renv: dict, name: str, workdir: Path) -> Path:
+UDDW_CALL = "work=uddw(opt.from,"
+
+
+def runbook_script(renv: dict, name: str, workdir: Path, stage_rdr: Path | None = None) -> Path:
     """Local copy of a runbook script that loads the portable davinci library.
 
     thm_pre/post_process.dv start with source() of ASU's internal library_mars.dvrc
     (/themis/lib/dav_lib, ASU GDAL, ASU DB settings). library_linux.dvrc loads the same
     science libraries (themis_science, themis_isis3, thm module) but honours DV_HOME/DV_LIB/
-    DV_GDAL_PATH from the environment. Nothing else in the script is changed.
+    DV_GDAL_PATH from the environment.
+
+    stage_rdr (thm_pre_process.dv only): a local copy of the scene's RDR. uddw(http=1) downloads the
+    RDR to $TMPDIR/<id>RDR.QUB only if that file does not exist, and davinci's $TMPDIR is a new
+    dv_<pid> folder per process, so one line copying the local RDR there is inserted before the uddw
+    call. The scene id still goes to uddw, so its database lookups are unchanged. Nothing else in
+    the script is changed.
     """
     src = Path(renv.get("DV_LIB", "")) / "bin" / name
     if not src.exists():
@@ -365,13 +375,29 @@ def runbook_script(renv: dict, name: str, workdir: Path) -> Path:
     txt = src.read_text(errors="replace")
     if ASU_LIBRARY_SOURCE not in txt:
         raise PipelineError("env", f"{src}: expected ASU library source() line not found; check the script")
+    txt = txt.replace(ASU_LIBRARY_SOURCE, 'source($DV_LIB+"/library_linux.dvrc")', 1)
+    if stage_rdr is not None:
+        if UDDW_CALL not in txt:
+            raise PipelineError("env", f"{src}: expected uddw call not found; cannot stage the local RDR")
+        if "'" in str(stage_rdr):
+            raise PipelineError("env", f"cannot stage an RDR path containing a quote: {stage_rdr}")
+        stage = f"system(\"cp '{stage_rdr}' '\"+$TMPDIR+\"/\"+opt.from+\"RDR.QUB'\")\n"
+        txt = txt.replace(UDDW_CALL, stage + UDDW_CALL, 1)
     out = workdir / f"_{name}"
-    out.write_text(txt.replace(ASU_LIBRARY_SOURCE, 'source($DV_LIB+"/library_linux.dvrc")', 1))
+    out.write_text(txt)
     return out
 
 
 # ----------------------------------------------------------------------------- steps
-def step_ingest(p: Paths, env: dict, mode: str):
+def local_rdr(stem: str, rdr_dir: Path | None) -> Path | None:
+    """<rdr_dir>/<id>RDR.QUB if it exists and is non-empty (download_rdrs.py writes this layout)."""
+    if rdr_dir is None:
+        return None
+    f = Path(rdr_dir) / f"{stem}RDR.QUB"
+    return f if f.exists() and f.stat().st_size > 0 else None
+
+
+def step_ingest(p: Paths, env: dict, mode: str, rdr_dir: Path | None = None):
     if p.lev1.exists() and p.lev1.stat().st_size == 0:
         p.lev1.unlink()                     # left by a failed runbook fetch; refetch
     if p.lev1.exists():
@@ -380,7 +406,8 @@ def step_ingest(p: Paths, env: dict, mode: str):
         atomic_isis(lambda t: ["thm2isis", f"from={p.src}", f"to={t}"], p.lev1, env)
     else:  # runbook: Rogers' thm_pre_process.dv takes the id and builds lev1 itself
         renv = runbook_env(env)
-        run(["davinci", "-q", "-f", str(runbook_script(renv, "thm_pre_process.dv", p.workdir)),
+        staged = local_rdr(p.stem, rdr_dir)
+        run(["davinci", "-q", "-f", str(runbook_script(renv, "thm_pre_process.dv", p.workdir, stage_rdr=staged)),
              f"from={p.stem}", f"to={p.lev1}"], renv, cwd=p.workdir)
         if not p.lev1.exists():
             raise PipelineError("command_failed", "thm_pre_process.dv produced no lev1")
@@ -388,7 +415,9 @@ def step_ingest(p: Paths, env: dict, mode: str):
             # uddw(http=1) downloads the RDR from ASU; when ASU's query/download service is down it
             # leaves an empty or non-PDS file and thm_pre_process writes a 0-byte lev1 (2026-11-20 outage)
             p.lev1.unlink()
-            raise PipelineError("fetch_failed", "thm_pre_process.dv wrote an empty lev1 (ASU download failed?)")
+            how = f"staged local RDR {staged}" if staged else "ASU download"
+            raise PipelineError("fetch_failed", f"thm_pre_process.dv wrote an empty lev1 ({how} failed?)")
+        return f"done (local RDR {staged.name})" if staged else "done (ASU download)"
     return "done"
 
 
@@ -502,25 +531,74 @@ def tes_service_up(timeout: float = 30.0) -> bool:
 TES_QUERY = "http://app-davinci.mars.asu.edu//Davinci/PSQLTESQueryTool"
 
 
-def tes_db_error(minlat: float, maxlat: float, timeout: float = 120.0) -> str | None:
-    """Ask the TES footprint table for a latitude-band count, as the overlay's query scans it. The ASU
-    service answers database failures with HTTP 200 and a 'SQL Error: ...' body, which themis_tes_overlay
-    reads as zero rows (seen 2026-11-23/25: 'could not read block ... Input/output error'). Returns the
-    error text, or None if the table answered. Only called when a scene came back with no footprints."""
+# themis_tes_overlay's default footprint filters (atm_steps/themis_tes_overlay.dav); albedo comes from the caller.
+OVERLAY_FILTERS = dict(ock_start=1583, ock_end=7000, emission=10, incidence=80, temperature=255,
+                       dust=0.15, waterice=0.08)
+
+
+def _asu_get(base: str, query: str, timeout: float) -> str:
     import urllib.parse
     import urllib.request
-    q = (f"select count(*) from tes_4_jmars where latitude between {min(minlat, maxlat):.3f} "
-         f"and {max(minlat, maxlat):.3f}")
-    url = TES_QUERY + "?" + urllib.parse.urlencode({"queryString": q, "displayHeader": 1})
+    url = base + "?" + urllib.parse.urlencode({"queryString": query, "displayHeader": 1})
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        return r.read(1 << 20).decode("utf-8", "replace")
+
+
+def overlay_count_query(outline: str, minlat: float, maxlat: float, albedo: float) -> str:
+    """count(*) with exactly the WHERE clause themis_tes_overlay sends."""
+    f = OVERLAY_FILTERS
+    return (f"select count(*) from tes_4_jmars where ST_contains('{outline}',fp) "
+            f"and orbit_counter_keeper>{f['ock_start']} and orbit_counter_keeper<{f['ock_end']} "
+            f"and latitude between {min(minlat, maxlat):f} and {max(minlat, maxlat):f} "
+            f"and emission<{f['emission']:f} and incidence<{f['incidence']:f} and tot_dust<{f['dust']:f} "
+            f"and tot_ice<{f['waterice']:f} and lambert_albedo<{albedo:f} and target_temperature>{f['temperature']:f}")
+
+
+def tes_db_error(stem: str, minlat: float, maxlat: float, albedo: float, timeout: float = 300.0) -> str | None:
+    """Rerun the overlay's own TES query as a count. The ASU service answers database failures with
+    HTTP 200 and a 'SQL Error: ...' body, which themis_tes_overlay reads as zero rows. Returns the error
+    text, or None if the query answered (a true zero then means no footprints pass the filters).
+
+    Until 2026-12-02 this probe counted a latitude band with no other filter. Since 2026-11-23 that full
+    scan hits a damaged block in ASU's tes_4_jmars ('could not read block 2175479 ... Input/output
+    error', still present 2026-12-02), so the probe reported a database error for every scene, while
+    the overlay's query (spatial and orbit filters) still answers. Only called when a scene came back
+    with no footprints or no _tes.hdf."""
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as r:
-            body = r.read(4096).decode("utf-8", "replace")
-    except Exception as e:                            # unreachable or timed out: also not a real "none"
+        body = _asu_get(TES_SERVICE, f"select pgis_outline from thmteam.pgisgeom where file_id='{stem}'", timeout)
+    except Exception as e:                            # unreachable or timed out: not a real "none"
+        return f"THEMIS outline query failed: {type(e).__name__}: {e}"
+    lines = [ln.strip() for ln in body.strip().splitlines() if ln.strip()]
+    if "SQL Error" in body or len(lines) < 2:
+        return f"THEMIS outline query failed: {lines[0][:200] if lines else 'empty answer'}"
+    outline = lines[1]
+    try:
+        body = _asu_get(TES_QUERY, overlay_count_query(outline, minlat, maxlat, albedo), timeout)
+    except Exception as e:
         return f"TES query failed: {type(e).__name__}: {e}"
     return body.strip().splitlines()[0][:200] if "SQL Error" in body or "ERROR" in body else None
 
 
+MIN_ATM_FOOTPRINTS = 5            # below this, a trimmed latitude window is retried over the full outline
+
+
 def step_atm(p: Paths, env: dict, minlat: float, maxlat: float, albedo: float) -> dict:
+    """TES overlay + themis_correct. If a trimmed latitude window (anything but -90..90) leaves fewer than
+    MIN_ATM_FOOTPRINTS footprints and no _tes.hdf, retry once over the whole image outline (the overlay's
+    ST_contains already limits footprints to the image). Added 2026-12-02: I33195002 and I34767005 have
+    39 and 21 footprints over the outline but 3 and 4 inside the batch's 0.5° end margins, and failed
+    as atm_empty."""
+    res = _step_atm_once(p, env, minlat, maxlat, albedo)
+    if res.get("retry_full_outline"):
+        log.info("%s: %s TES footprints in lat %.3f..%.3f; retrying over the full outline",
+                 p.stem, res.get("n_tes_footprints"), minlat, maxlat)
+        full = _step_atm_once(p, env, -90.0, 90.0, albedo, allow_retry=False)
+        full["lat_window"] = f"full outline (trimmed {minlat:.3f}..{maxlat:.3f} gave {res.get('n_tes_footprints')})"
+        return full
+    return res
+
+
+def _step_atm_once(p: Paths, env: dict, minlat: float, maxlat: float, albedo: float, allow_retry: bool = True) -> dict:
     if p.tes_hdf.exists() and p.tes_hdf.stat().st_size > 500_000:
         return {"skipped": "exists"}
     if not tes_service_up():
@@ -541,8 +619,12 @@ def step_atm(p: Paths, env: dict, minlat: float, maxlat: float, albedo: float) -
     if "returned null" in out:
         raise PipelineError("tes_query_failed", "themis_tes_overlay returned null (ASU TES service?)")
     empty = bool(re.search(r"no TES footprints overlap", out)) or info["n_tes_footprints"] == 0
+    trimmed = (minlat, maxlat) != (-90.0, 90.0)
+    if allow_retry and trimmed and (info["n_tes_footprints"] or 0) < MIN_ATM_FOOTPRINTS and \
+            (not p.tes_hdf.exists() or p.tes_hdf.stat().st_size < 500_000):
+        return dict(info, retry_full_outline=True)
     if empty or not p.tes_hdf.exists() or p.tes_hdf.stat().st_size < 500_000:
-        err = tes_db_error(minlat, maxlat)            # an ASU database fault looks like zero footprints
+        err = tes_db_error(p.stem, minlat, maxlat, albedo)   # an ASU database fault looks like zero footprints
         if err:
             raise PipelineError("tes_query_failed", f"ASU TES database error, retry later: {err}")
     if empty:
@@ -568,13 +650,14 @@ def step_emissivity(p: Paths, env: dict) -> str:
     return "done"
 
 
-def step_regional_atm(p: Paths, window_deg: float, min_footprints: int) -> dict:
+def step_regional_atm(p: Paths, window_deg: float, min_footprints: int, height_km: float = 0.0) -> dict:
     """Replace themis_correct's per-footprint surf by the regional-atmosphere surf (regional_atm.py)."""
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import regional_atm
     if not p.tesover.exists():
         raise PipelineError("atm_empty", f"missing {p.tesover.name}")
-    res = regional_atm.apply(p.tes_hdf, p.emiss_hdf, p.tesover, p.lev2, window_deg, min_footprints)
+    res = regional_atm.apply(p.tes_hdf, p.emiss_hdf, p.tesover, p.lev2, window_deg, min_footprints,
+                             height_scale_km=height_km or None)
     if p.emiss_hdf.exists():
         p.emiss_hdf.unlink()                  # now stored (compressed) inside _tes.hdf
     if res.get("valid_px_regional", 1) == 0:
@@ -630,8 +713,9 @@ def cleanup(p: Paths):
 def process(src: Path, workdir: Path, *, ingest: str = "rdr", allow_uncalibrated_edr: bool = False,
             index_t: tuple[float | None, float | None] = (None, None), gate_tol: float = 15.0,
             atm_minlat: float = -90.0, atm_maxlat: float = 90.0, atm_albedo: float = 0.25,
-            atm_mode: str = "regional", atm_window_deg: float = 3.0, atm_min_footprints: int = 5,
-            crop_bbox=None, map_template: Path | None = None, keep_intermediates: bool = False) -> dict:
+            atm_mode: str = "regional", atm_window_deg: float = 1.0, atm_min_footprints: int = 5,
+            atm_height_km: float = ATM_HEIGHT_KM, crop_bbox=None, map_template: Path | None = None, keep_intermediates: bool = False,
+            rdr_dir: Path | None = None) -> dict:
     workdir.mkdir(parents=True, exist_ok=True)
     p = Paths.build(src.resolve(), workdir.resolve())
     man = Manifest.load_or_new(p.manifest)
@@ -642,7 +726,7 @@ def process(src: Path, workdir: Path, *, ingest: str = "rdr", allow_uncalibrated
                     started=dt.datetime.now().isoformat(timespec="seconds"), status="running",
                     params=dict(atm_minlat=atm_minlat, atm_maxlat=atm_maxlat, atm_albedo=atm_albedo,
                                 atm_mode=atm_mode, atm_window_deg=atm_window_deg,
-                                atm_min_footprints=atm_min_footprints,
+                                atm_min_footprints=atm_min_footprints, atm_height_scale_km=atm_height_km,
                                 crop_bbox_requested=crop_bbox, gate_tol_K=gate_tol,
                                 index_T=index_t, map_template=str(map_template) if map_template else None),
                     error=None)
@@ -661,7 +745,7 @@ def process(src: Path, workdir: Path, *, ingest: str = "rdr", allow_uncalibrated
             man.data["input"] = dict(path=str(p.src), product_type=ptype, md5=md5(p.src), bytes=p.src.stat().st_size)
             if ptype == "EDR" and not allow_uncalibrated_edr:
                 raise PipelineError("bad_input", "EDR input is uncalibrated raw DN; use the RDR. (To reproduce v1, run themis_pipeline_legacy_edr.py.)")
-        timed("ingest", step_ingest, p, env, ingest)
+        timed("ingest", step_ingest, p, env, ingest, rdr_dir)
         man.data["filters"] = timed("band_check", check_filters, p.lev1)
         if ingest == "rdr":
             timed("units_gate_lev1", units_gate, p.lev1, *index_t, gate_tol)
@@ -675,7 +759,7 @@ def process(src: Path, workdir: Path, *, ingest: str = "rdr", allow_uncalibrated
         timed("atm_correct", step_atm, p, env, atm_minlat, atm_maxlat, atm_albedo)
         if atm_mode == "regional":
             timed("emissivity", step_emissivity, p, env)
-            timed("regional_atm", step_regional_atm, p, atm_window_deg, atm_min_footprints)
+            timed("regional_atm", step_regional_atm, p, atm_window_deg, atm_min_footprints, atm_height_km)
         qa = timed("qa", step_qa, p)
         man.data["qa"] = qa
         timed("georef", step_georef, p, qa.get("surf_shape"))
@@ -710,11 +794,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--atm-mode", choices=["regional", "footprint"], default="regional",
                     help="regional (default): one transmittance per image row from the TES footprints within "
                          "--atm-window-deg of latitude; footprint: themis_correct's per-footprint result")
-    ap.add_argument("--atm-window-deg", type=float, default=3.0)
+    ap.add_argument("--atm-window-deg", type=float, default=1.0)   # 3.0 before 2026-12-02
     ap.add_argument("--atm-min-footprints", type=int, default=5)
+    ap.add_argument("--atm-height-km", type=float, default=ATM_HEIGHT_KM,
+                    help="scale height of the regional atmosphere's height term, km (0 = row-only; "
+                         "default since 2026-12-02 from the P2h leave-orbit-out rule)")
     ap.add_argument("--crop", type=float, nargs=4, metavar=("MINLAT", "MAXLAT", "MINLON", "MAXLON"))
     ap.add_argument("--map-template", type=Path, help="match an existing lev2 grid (validation)")
     ap.add_argument("--keep-intermediates", action="store_true")
+    ap.add_argument("--rdr-dir", type=Path, default=Path(os.environ["THEMIS_RDR_DIR"]) if os.environ.get("THEMIS_RDR_DIR") else None,
+                    help="--ingest runbook: stage <rdr-dir>/<id>RDR.QUB for thm_pre_process instead of downloading it from ASU "
+                         "(default $THEMIS_RDR_DIR)")
     ap.add_argument("-v", "--verbose", action="store_true")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO,
@@ -729,8 +819,8 @@ def main(argv: list[str] | None = None) -> int:
     res = process(a.src, a.workdir, ingest=a.ingest, allow_uncalibrated_edr=a.allow_uncalibrated_edr,
                   index_t=t, gate_tol=a.gate_tol, atm_minlat=a.atm_minlat, atm_maxlat=a.atm_maxlat,
                   atm_albedo=a.atm_albedo, atm_mode=a.atm_mode, atm_window_deg=a.atm_window_deg,
-                  atm_min_footprints=a.atm_min_footprints, crop_bbox=tuple(a.crop) if a.crop else None,
-                  map_template=a.map_template, keep_intermediates=a.keep_intermediates)
+                  atm_min_footprints=a.atm_min_footprints, atm_height_km=a.atm_height_km, crop_bbox=tuple(a.crop) if a.crop else None,
+                  map_template=a.map_template, keep_intermediates=a.keep_intermediates, rdr_dir=a.rdr_dir)
     print(json.dumps({k: res.get(k) for k in ("scene", "status", "error", "qa")}, indent=2, default=str))
     return 0 if res.get("status") == "ok" else 1
 

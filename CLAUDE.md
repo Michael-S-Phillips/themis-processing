@@ -31,12 +31,22 @@ and are kept for history; the "radiance unit scale" fix in them is wrong.
 `pipeline/themis_emissivity_full.dv`, which writes the THEMIS emissivity E for every pixel, computed
 exactly as inside `themis_correct`. It then runs `pipeline/regional_atm.py`. For each image row this
 takes the median of the per-footprint transmittances (`atm` in `_tes.hdf`) over the footprints within
-a 3° latitude window, and sets surf = E / T(row). In `<id>_tes.hdf`, `surf` is now the regional
+a latitude window (1° since 2026-12-02, 3° before), and sets surf = E / T(row). In `<id>_tes.hdf`, `surf` is now the regional
 product. `surf_footprint` keeps `themis_correct`'s per-footprint result, and `emiss` and `t_regional`
 are stored too. Coverage is about 4x larger (whole strip, not just under footprints); files are
-~6x larger. Flags: `--atm-mode {regional,footprint}`, `--atm-window-deg 3.0`,
-`--atm-min-footprints 5`. Why 3° and why regional: validation wiki §4.2 (cross-scene repeatability
-with independent TES orbits). Production uses `--ingest runbook` (chain C radiance processing).
+~6x larger. Flags: `--atm-mode {regional,footprint}`, `--atm-window-deg 1.0`,
+`--atm-min-footprints 5`. Why regional: validation wiki §4.2 (cross-scene repeatability with
+independent TES orbits). **Window 1° since 2026-12-02** (was 3°): the choice of the frozen decision
+rule in `massif-themis-analysis/wiki/methods/atm-correction-validation-plan.md` (leave-orbit-out
+accuracy against TES, P2). Finished scenes were redone offline with
+`massif-themis-analysis/scripts/redo_regional_window.py`; `row_latitudes` reads `<id>.georef.json` when
+the lev2 cube is gone. The version stayed 2.1.1; the window is in `_tes.hdf` attrs and the manifest.
+**Height term since 2026-12-02** (`--atm-height-km`, default `ATM_HEIGHT_KM` = 33.3 km; 0 = row-only):
+each footprint's atm is referred to the row's median footprint elevation and each pixel gets
+atm × exp(−Δz/H), with MOLA from `$ISISDATA/base/dems/molaMarsPlanetaryRadius0004.cub` (`regional_atm.Dem`;
+central meridian 180, use its CRS). H is the choice of the frozen P2h rule in the same plan page. Adds
+`elev` and `z_ref` to `_tes.hdf`; attr `atm_height_scale_km`. Finished scenes were redone with the same redo
+script. Tests: `python pipeline/test_regional_atm.py [--scene <workdir>/<id>]`. Production uses `--ingest runbook` (chain C radiance processing).
 `_atm.dcs.png` is still made from the per-footprint result.
 Footprints with non-finite `atm` are left out of the median (fixed 2026-11-20). `themis_correct` gives
 atm = +inf to footprints that have no THEMIS pixels, for example those outside a cropped lev2. Before
@@ -65,6 +75,19 @@ recomputes `surf` from the stored `surf_footprint` and `emiss` without rerunning
   `tes_4_jmars`; an SQL error or no answer fails the scene as `tes_query_failed`. Quick manual check:
   `curl -G http://app-davinci.mars.asu.edu//Davinci/PSQLTESQueryTool --data-urlencode "queryString=select
   count(*) from tes_4_jmars where latitude between -30 and -29" --data-urlencode displayHeader=1`.
+  *Fixed 2026-12-02:* the damaged block was still there on 2026-12-02 (`could not read block 2175479`), so
+  that latitude-scan probe failed for every scene and turned every empty result into `tes_query_failed`.
+  `tes_db_error()` now fetches the scene outline (`thmteam.pgisgeom`) and reruns the overlay's own WHERE
+  clause as a `count(*)` (`overlay_count_query`); on 2026-12-02 that answered for I26171004 (1,141),
+  I34767005 (21) and I33195002 (39). The latitude-scan `curl` above now shows only that the table is
+  damaged, not whether a scene's query works.
+- *Local RDR staging (2026-12-02).* `--ingest runbook` with `--rdr-dir DIR` (or `$THEMIS_RDR_DIR`) inserts one
+  line in the local copy of `thm_pre_process.dv` that copies `DIR/<id>RDR.QUB` into davinci's per-process
+  `$TMPDIR` (`dv_<pid>`) before `uddw(http=1)`, which then skips its ASU download (`fexists`). The scene id
+  still goes to `uddw`, so its database lookups are unchanged. Without a local RDR it downloads as before.
+  `run_pipeline_batch.py` passes `--rdr-dir massif-themis-analysis/rdrs` for runbook runs; fill it with
+  `download_rdrs.py` (ODE). Of the 104 `fetch_failed` scenes, 102 have an RDR in ODE; 2 (e.g. I09024002) do
+  not. Tests: `python pipeline/test_asu_access.py [--live]`.
 - *Partial-band scenes in the regional atmosphere (2026-11-25).* `regional_atm.py` required a finite
   atmosphere in all 9 bands, so padded 8-band scenes lost every footprint and failed `atm_empty`
   ("regional atmosphere left no valid pixels"). It now uses only the bands present (`present_bands`);
