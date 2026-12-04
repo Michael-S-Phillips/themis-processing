@@ -93,6 +93,19 @@ recomputes `surf` from the stored `surf_footprint` and `emiss` without rerunning
   ("regional atmosphere left no valid pixels"). It now uses only the bands present (`present_bands`);
   absent bands are 0 in `surf`. Ten-band output is bit-identical (tested on I06456003). Scenes that already
   have a converted `_tes.hdf` can be redone offline with `regional_atm.apply(..., redo=True)`.
+- *`atm_empty` was a file-size test (fixed 2026-12-03).* `step_atm` called `_tes.hdf` empty below 0.5 MB.
+  themis_correct compresses its output, so the batch's small crops write complete files of 170–480 KB, and
+  11 scenes failed `atm_empty` with full `surf` cubes and valid footprints (I49645005, I49324007, I41123006,
+  I26258004, I33906002, I24864005, I33806002, I34767005, I35441005, I58563002, I34130005); all 11 are `ok`
+  after the rerun of 2026-12-03. `tes_hdf_ok()` now checks content: the file opens, `surf` has a finite
+  positive band-9 pixel, and `atm` has a footprint finite in THEMIS bands 3–9. Tests:
+  `python pipeline/test_tes_hdf_check.py [--work DIR]` (`--work` also checks every `ok` scene in a work
+  directory still passes). I52080003 (42 KB) passes the check but has 3 footprints over its full outline, 2
+  usable, below `atm_min_footprints` 5, so it now fails later in `regional_atm` as a true `atm_empty`.
+- *No THEMIS outline at ASU (2026-12-03).* I25334003 and I83651006 have no row in `thmteam.pgisgeom`
+  (`select count(*) ... where file_id='<id>'` returns 0), so the overlay finds no footprints and
+  `tes_db_error()` reports `tes_query_failed: THEMIS outline query failed: pgis_outline` ("retry later").
+  The failure is permanent, not an outage; retrying does not help.
 - The version stays 2.1.1: nothing changes for ten-band scenes, and a bump would reprocess every `ok`
   scene.
 

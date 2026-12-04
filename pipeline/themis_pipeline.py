@@ -582,6 +582,32 @@ def tes_db_error(stem: str, minlat: float, maxlat: float, albedo: float, timeout
 MIN_ATM_FOOTPRINTS = 5            # below this, a trimmed latitude window is retried over the full outline
 
 
+def tes_hdf_ok(path: Path) -> bool:
+    """True if themis_correct left a usable <id>_tes.hdf: it opens, `surf` has at least one finite positive
+    band-9 pixel, and `atm` has at least one footprint finite in THEMIS bands 3-9 (bands 1-2 are null in
+    padded 8-band scenes, see pad_bands).
+
+    Until 2026-12-03 this was a size test (> 0.5 MB). themis_correct compresses its output, so small crops
+    write complete files of 170-450 KB; I49645005, I49324007, I41123006, I26258004 and I33906002 failed
+    atm_empty with full `surf` cubes and 8-14 valid footprints, and I24864005 (padded 8-band) with 62."""
+    import h5py
+    if not path.exists() or path.stat().st_size == 0:
+        return False
+    try:
+        with h5py.File(path, "r") as h:
+            if "surf" not in h or "atm" not in h:
+                return False
+            surf, atm = h["surf"], h["atm"][()]
+            if surf.ndim != 3 or surf.shape[0] < 9 or atm.ndim != 3:
+                return False
+            b9 = surf[8]
+            if not np.any(np.isfinite(b9) & (b9 > 0)):
+                return False
+            return bool(np.isfinite(atm[2:9]).all(axis=0).any())
+    except (OSError, KeyError, ValueError):
+        return False
+
+
 def step_atm(p: Paths, env: dict, minlat: float, maxlat: float, albedo: float) -> dict:
     """TES overlay + themis_correct. If a trimmed latitude window (anything but -90..90) leaves fewer than
     MIN_ATM_FOOTPRINTS footprints and no _tes.hdf, retry once over the whole image outline (the overlay's
@@ -599,7 +625,7 @@ def step_atm(p: Paths, env: dict, minlat: float, maxlat: float, albedo: float) -
 
 
 def _step_atm_once(p: Paths, env: dict, minlat: float, maxlat: float, albedo: float, allow_retry: bool = True) -> dict:
-    if p.tes_hdf.exists() and p.tes_hdf.stat().st_size > 500_000:
+    if tes_hdf_ok(p.tes_hdf):
         return {"skipped": "exists"}
     if not tes_service_up():
         raise PipelineError("tes_query_failed", f"ASU TES service unreachable ({TES_SERVICE}); retry later")
@@ -621,17 +647,18 @@ def _step_atm_once(p: Paths, env: dict, minlat: float, maxlat: float, albedo: fl
     empty = bool(re.search(r"no TES footprints overlap", out)) or info["n_tes_footprints"] == 0
     trimmed = (minlat, maxlat) != (-90.0, 90.0)
     if allow_retry and trimmed and (info["n_tes_footprints"] or 0) < MIN_ATM_FOOTPRINTS and \
-            (not p.tes_hdf.exists() or p.tes_hdf.stat().st_size < 500_000):
+            not tes_hdf_ok(p.tes_hdf):
         return dict(info, retry_full_outline=True)
-    if empty or not p.tes_hdf.exists() or p.tes_hdf.stat().st_size < 500_000:
+    ok = tes_hdf_ok(p.tes_hdf)
+    if empty or not ok:
         err = tes_db_error(p.stem, minlat, maxlat, albedo)   # an ASU database fault looks like zero footprints
         if err:
             raise PipelineError("tes_query_failed", f"ASU TES database error, retry later: {err}")
     if empty:
         raise PipelineError("no_tes_footprints", "no TES footprints pass the overlay filters")
-    if not p.tes_hdf.exists() or p.tes_hdf.stat().st_size < 500_000:
+    if not ok:
         rc = re.search(r"__returncode__=(-?\d+)", out)
-        raise PipelineError("atm_empty", f"{p.tes_hdf.name} missing or < 0.5 MB (davinci exit {rc.group(1) if rc else '?'})")
+        raise PipelineError("atm_empty", f"{p.tes_hdf.name} missing, unreadable, or without valid surf/atm (davinci exit {rc.group(1) if rc else '?'})")
     return info
 
 
