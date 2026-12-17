@@ -44,7 +44,10 @@ from pathlib import Path
 
 import numpy as np
 
-PIPELINE_VERSION = "2.1.1"          # 2.1: regional-atmosphere correction (regional_atm.py) by default
+PIPELINE_VERSION = "2.2.0"          # 2.1: regional-atmosphere correction (regional_atm.py) by default
+# 2.2.0 (2026-12-11): thm_post_process.dv runs on the full projected strip and is cropped by pixel offset
+# afterwards. On the cropped lev2, thm.rectify failed and deplaid, arc() and destreak were skipped silently,
+# so <id>.cub was the lev2 unchanged (design: docs/superpowers/specs/2026-12-10-post-process-before-crop-design.md).
 ATM_HEIGHT_KM = 1 / 0.03                # regional_atm height term (P2h, 2026-12-02); 0 = row-only, as before
 # 2026-11-24: partial-band and TES-outage fixes kept at 2.1.1. Nothing changes for 10-band scenes, so ok
 # scenes are not reprocessed; runs with the fixes show the steps band_check and pad_bands in their manifests.
@@ -91,6 +94,10 @@ class Paths:
     def lev1(self): return self.f(".lev1.cub")
     @property
     def lev2(self): return self.f(".lev2.cub")
+    @property
+    def lev2full(self): return self.f(".lev2full.cub")     # uncropped lev2, input of thm_post_process.dv
+    @property
+    def ppfull(self): return self.f(".ppfull.cub")         # thm_post_process.dv output before the crop
     @property
     def canonical(self): return self.f(".cub")             # what themis_correct reads
     @property
@@ -209,6 +216,7 @@ THEMIS_BANDBIN = {"OriginalBand": list(range(1, 11)), "FilterNumber": list(range
                   "Center": [6.78, 6.78, 7.93, 8.56, 9.35, 10.21, 11.04, 11.79, 12.57, 14.88],
                   "Width": [1.01, 1.01, 1.09, 1.16, 1.2, 1.1, 1.19, 1.07, 0.81, 0.87]}
 ISIS_NULL_F4 = np.frombuffer(bytes.fromhex("fbff7fff"), "<f4")[0]     # ISIS3 Real NULL (0xFF7FFFFB)
+FILTER_WL = dict(zip(THEMIS_BANDBIN["FilterNumber"], THEMIS_BANDBIN["Center"]))   # filter -> um
 
 
 def pad_to_ten_bands(cube: Path) -> dict:
@@ -297,6 +305,111 @@ def read_isis_band(path: Path, band: int, *, by_filter: bool = False) -> np.ndar
 
 def brightness_temp(L_w_m2_um: np.ndarray, lam_um: float) -> np.ndarray:
     return C2 / (lam_um * np.log1p(C1 / (lam_um ** 5 * L_w_m2_um)))
+
+
+def planck(lam_um: float, T: np.ndarray) -> np.ndarray:
+    """Blackbody radiance, W m-2 sr-1 um-1."""
+    return C1 / lam_um ** 5 / np.expm1(C2 / (lam_um * T))
+
+
+# ----------------------------------------------------------------------------- map grids (2.2.0)
+def map_corner(path: Path) -> tuple[float, float, float, int, int]:
+    """(UpperLeftCornerX m, UpperLeftCornerY m, PixelResolution m/px, samples, lines) from an ISIS label."""
+    import pvl
+    lab = pvl.loads(_isis_label(path))["IsisCube"]
+    q = lambda v: float(getattr(v, "value", v))
+    m, d = lab["Mapping"], lab["Core"]["Dimensions"]
+    return (q(m["UpperLeftCornerX"]), q(m["UpperLeftCornerY"]), q(m["PixelResolution"]),
+            int(d["Samples"]), int(d["Lines"]))
+
+
+def pixel_offset(full: Path, sub: Path, tol: float = 0.1) -> tuple[int, int]:
+    """0-based (sample, line) of sub's upper-left pixel in full's grid. Raises grid_mismatch unless both
+    offsets are within tol of whole pixels, the resolutions agree and sub lies inside full."""
+    fx, fy, fr, fns, fnl = map_corner(full)
+    sx, sy, sr, sns, snl = map_corner(sub)
+    if abs(fr - sr) > 1e-5 * fr:          # davinci-written labels keep ~6 significant figures (104.365)
+        raise PipelineError("grid_mismatch", f"{sub.name} resolution {sr} vs {full.name} {fr}")
+    s, l = (sx - fx) / fr, (fy - sy) / fr
+    si, li = round(s), round(l)
+    if abs(s - si) > tol or abs(l - li) > tol:
+        raise PipelineError("grid_mismatch", f"{sub.name} offset in {full.name} is ({s:.3f}, {l:.3f}) px, not whole pixels")
+    if si < 0 or li < 0 or si + sns > fns or li + snl > fnl:
+        raise PipelineError("grid_mismatch", f"{sub.name} ({sns}x{snl} at {si},{li}) outside {full.name} ({fns}x{fnl})")
+    return si, li
+
+
+def crop_by_offset(src: Path, dst: Path, sample: int, line: int, ns: int, nl: int, env: dict) -> None:
+    """ISIS crop at a 0-based pixel offset, written BandSequential (as pad_to_ten_bands needs)."""
+    if dst.exists():
+        dst.unlink()
+    run(["crop", f"from={src}", f"to={dst}+BandSequential", f"sample={sample + 1}", f"line={line + 1}",
+         f"nsamples={ns}", f"nlines={nl}"], env)
+    if not dst.exists():
+        raise PipelineError("command_failed", f"crop of {src.name} produced no output")
+
+
+# ----------------------------------------------------------------------------- post-process gates (2.2.0)
+POST_PROCESS_FAILURES = ("Cannot rectify", "Cannot find the corners", "not a struct")
+
+
+def post_process_errors(log_text: str) -> list[str]:
+    """Failure messages of thm_post_process.dv found in its output (rectify failed, later steps skipped)."""
+    return [s for s in POST_PROCESS_FAILURES if s in log_text]
+
+
+def _valid_pair(lev2: Path, canon: Path):
+    fl, fc = cube_filters(lev2), cube_filters(canon)
+    for f in range(3, 10):
+        if f in fl and f in fc:
+            a = read_isis_band(lev2, f, by_filter=True).astype(np.float64)
+            b = read_isis_band(canon, f, by_filter=True).astype(np.float64)
+            if a.shape != b.shape:
+                raise PipelineError("grid_mismatch", f"filter {f}: {canon.name} {b.shape} vs {lev2.name} {a.shape}")
+            yield f, a, b, np.isfinite(a) & np.isfinite(b) & (a > 0) & (b > 0)
+
+
+def check_post_process_changed(lev2: Path, canon: Path) -> None:
+    """post_process_failed if the post-processed cube equals the lev2 in every band 3-9 (nothing ran)."""
+    if all(np.array_equal(a[ok], b[ok]) for _, a, b, ok in _valid_pair(lev2, canon)):
+        raise PipelineError("post_process_failed", f"{canon.name} equals {lev2.name} in bands 3-9")
+
+
+def removed_fraction(lev2: Path, canon: Path) -> dict[int, float]:
+    """Per filter 3-9: median(lev2 - canonical) / median(lev2) over pixels valid in both."""
+    out = {}
+    for f, a, b, ok in _valid_pair(lev2, canon):
+        if ok.any():
+            out[f] = round(float(np.median(a[ok] - b[ok]) / np.median(a[ok])), 4)
+    return out
+
+
+def additive_intercept(cube: Path, block: int = 200, min_sd_K: float = 3.0) -> dict:
+    """QA: additive radiance left in a radiance cube. In row blocks of `block` lines whose Tmax (maximum
+    brightness temperature over filters 3-9) has SD >= min_sd_K, fit L = a B(Tmax) + c per filter; ratio =
+    median over blocks of c / median B. Post-processing (arc) should bring it below 0.01 in bands 4-8."""
+    fl = [f for f in cube_filters(cube) if 3 <= f <= 9]
+    L = {f: read_isis_band(cube, f, by_filter=True).astype(np.float64) * 1e4 for f in fl}   # W cm-2 -> W m-2
+    L = {f: v for f, v in L.items() if np.any(np.isfinite(v) & (v > 0))}   # padded (all-NULL) filters dropped
+    fl = list(L)
+    valid = np.all([np.isfinite(v) & (v > 0) for v in L.values()], axis=0)
+    import warnings
+    with np.errstate(all="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)          # all-NaN pixels outside the strip
+        Tmax = np.nanmax([np.where(valid, brightness_temp(L[f], FILTER_WL[f]), np.nan) for f in fl], axis=0)
+    per = {f: [] for f in fl}
+    n = 0
+    for r0 in range(0, valid.shape[0], block):
+        v = valid[r0:r0 + block]
+        t = Tmax[r0:r0 + block][v]
+        if t.size < 100 or np.std(t) < min_sd_K:
+            continue
+        n += 1
+        for f in fl:
+            x = planck(FILTER_WL[f], t)
+            a, c = np.linalg.lstsq(np.c_[x, np.ones_like(x)], L[f][r0:r0 + block][v], rcond=None)[0]
+            per[f].append(c / np.median(x))
+    return dict(n_blocks=n, ratio={f: round(float(np.median(r)), 4) for f, r in per.items() if r})
 
 
 def ensure_env() -> dict:
@@ -480,10 +593,14 @@ def step_crop(p: Paths, env: dict, bbox: tuple[float, float, float, float] | Non
     c = (max(mnla, cmin), min(mxla, cmax), max(mnlo, cwest), min(mxlo, ceast))
     if c[0] >= c[1] or c[2] >= c[3]:
         raise PipelineError("crop_empty", f"crop bbox {bbox} does not overlap cube {cmin,cmax,cwest,ceast}")
+    # The label still has MinimumLatitude, so this lev2 is a fresh cam2map output and must be cropped, even if
+    # a marker from an earlier run matches (2.1.1 returned early here and left a rerun's lev2 uncropped).
     marker = p.f(".lev2.cropped")
     want = ",".join(f"{x:.4f}" for x in c)
-    if marker.exists() and marker.read_text().strip() == want:
-        return c
+    # 2.2.0: keep the uncropped strip; thm_post_process.dv needs its edges and corners (step_canonical).
+    full_tmp = p.f(".lev2full.partial.cub")
+    shutil.copyfile(p.lev2, full_tmp)
+    full_tmp.replace(p.lev2full)
     tmp = p.f(".crop.partial.cub")
     if tmp.exists():
         tmp.unlink()
@@ -494,21 +611,65 @@ def step_crop(p: Paths, env: dict, bbox: tuple[float, float, float, float] | Non
     return c
 
 
-def step_canonical(p: Paths, env: dict, mode: str):
-    """<id>.cub = radiance cube read by themis_correct. RDR mode: exact copy, no scaling."""
-    if p.canonical.exists():
+def ensure_lev2full(p: Paths, env: dict) -> str:
+    """The uncropped lev2 for post-processing; re-projected from lev1 if a run stopped after the crop."""
+    if p.lev2full.exists():
         return "exists"
+    atomic_isis(lambda t: ["cam2map", f"from={p.lev1}", f"to={t}"], p.lev2full, env)
+    return "reprojected"
+
+
+def step_canonical(p: Paths, env: dict, mode: str, cropped: bool = False) -> dict:
+    """<id>.cub = radiance cube read by themis_correct. RDR mode: exact copy, no scaling.
+
+    Runbook mode (2.2.0): thm_post_process.dv (rectify -> deplaid -> arc -> destreak) runs on the full
+    projected strip, because rectify needs the strip's edges and corners, and its output is cropped to the
+    lev2 grid by pixel offset. Gates: failure messages in the davinci output, an output equal to the input
+    in bands 3-9, or a grid different from the lev2 fail the scene as post_process_failed / grid_mismatch."""
+    if p.canonical.exists():
+        return {"status": "exists"}
+    tmp = p.f(".canon.partial.cub")
     if mode == "rdr":
-        tmp = p.f(".canon.partial.cub")
         shutil.copyfile(p.lev2, tmp)          # SMB share: no symlinks
         tmp.replace(p.canonical)
+        return {"status": "done", "source": "lev2"}
+    renv = runbook_env(env)
+    src = p.lev2
+    if cropped:
+        ensure_lev2full(p, env)
+        src = p.lev2full
+    if p.ppfull.exists():
+        p.ppfull.unlink()
+    out = run(["davinci", "-q", "-f", str(runbook_script(renv, "thm_post_process.dv", p.workdir)),
+               f"from={src}", f"to={p.ppfull}"], renv, cwd=p.workdir, check=False)
+    errs = post_process_errors(out)
+    if errs:
+        raise PipelineError("post_process_failed", f"thm_post_process.dv on {src.name}: {errs}")
+    if "__returncode__=0" not in out or not p.ppfull.exists():
+        raise PipelineError("post_process_failed", f"thm_post_process.dv on {src.name} exited non-zero or wrote nothing")
+    offset = None
+    if cropped:
+        if map_corner(p.ppfull)[3:] != map_corner(src)[3:]:
+            raise PipelineError("grid_mismatch", f"{p.ppfull.name} {map_corner(p.ppfull)[3:]} vs {src.name} {map_corner(src)[3:]}")
+        offset = pixel_offset(src, p.lev2)
+        ns, nl = map_corner(p.lev2)[3:]
+        crop_by_offset(p.ppfull, tmp, *offset, ns, nl, env)
     else:
-        renv = runbook_env(env)
-        run(["davinci", "-q", "-f", str(runbook_script(renv, "thm_post_process.dv", p.workdir)),
-             f"from={p.lev2}", f"to={p.canonical}"], renv, cwd=p.workdir)
-        if not p.canonical.exists():
-            raise PipelineError("command_failed", "thm_post_process.dv produced no output")
-    return "done"
+        p.ppfull.replace(tmp)
+    if pixel_offset(p.lev2, tmp) != (0, 0) or map_corner(tmp)[3:] != map_corner(p.lev2)[3:]:
+        raise PipelineError("grid_mismatch", f"post-processed grid {map_corner(tmp)} vs lev2 {map_corner(p.lev2)}")
+    check_post_process_changed(p.lev2, tmp)
+    frac = removed_fraction(p.lev2, tmp)
+    tmp.replace(p.canonical)
+    for f in (p.ppfull, p.lev2full):
+        if f.exists():
+            f.unlink()
+    # arc() uses 50x50 boxes past the first 300 lines and 50 columns, > 225 K, Tmax SD > 3 K. Short or thermally
+    # uniform scenes have none; it then removes nothing ("Unable to attempt automatic correction!"). Not a failure
+    # of the method as published, but the additive radiance stays in: recorded here and as a QA warning.
+    arc_applied = "Unable to attempt automatic correction" not in out
+    return {"status": "done", "source": src.name, "offset": list(offset) if offset else None, "removed_fraction": frac,
+            "arc_applied": arc_applied}
 
 
 TES_SERVICE = "http://app-davinci.mars.asu.edu/Davinci/PSQLQueryTool"
@@ -730,8 +891,25 @@ def step_georef(p: Paths, surf_shape: list | None):
     p.georef.write_text(json.dumps(g, indent=2))
 
 
+def supersede(p: Paths, old_version: str) -> list[str]:
+    """Move an earlier version's products to <workdir>/superseded_<version>/ so they are neither reused nor lost.
+
+    Every step skips work whose output exists (lev2, the cropped marker, <id>.cub, _tes.hdf, the emissivity), so
+    a rerun at a new version would otherwise carry the old radiance and atmosphere through under the new version
+    number. lev1 does not depend on the version and is kept."""
+    keep = {p.lev1.name, p.manifest.name}
+    moved = []
+    dest = p.workdir / f"superseded_{old_version}"
+    for f in sorted(p.workdir.glob(f"{p.stem}*")) + sorted(p.workdir.glob(f"tesover_{p.stem}*")):
+        if f.is_file() and f.name not in keep:
+            dest.mkdir(exist_ok=True)
+            f.replace(dest / f.name)
+            moved.append(f.name)
+    return moved
+
+
 def cleanup(p: Paths):
-    for f in [p.lev1, p.lev2, p.canonical, p.emiss_hdf, p.f("_rematm.envi"), p.f("_rematm.envi.ers")]:
+    for f in [p.lev1, p.lev2, p.lev2full, p.ppfull, p.canonical, p.emiss_hdf, p.f("_rematm.envi"), p.f("_rematm.envi.ers")]:
         if f.exists():
             f.unlink()
 
@@ -749,6 +927,11 @@ def process(src: Path, workdir: Path, *, ingest: str = "rdr", allow_uncalibrated
     if man.data.get("status") == "ok" and man.data.get("pipeline_version") == PIPELINE_VERSION:
         log.info("%s already ok (v%s) — skipping", p.stem, PIPELINE_VERSION)
         return man.data
+    old_version = man.data.get("pipeline_version")
+    superseded = supersede(p, old_version) if old_version and old_version != PIPELINE_VERSION else []
+    if superseded:
+        log.info("%s: moved %d products of v%s to superseded_%s/", p.stem, len(superseded), old_version, old_version)
+        man.data = {"steps": {}, "superseded": {"version": old_version, "files": superseded}}
     man.data.update(scene=p.stem, pipeline_version=PIPELINE_VERSION, ingest_mode=ingest,
                     started=dt.datetime.now().isoformat(timespec="seconds"), status="running",
                     params=dict(atm_minlat=atm_minlat, atm_maxlat=atm_maxlat, atm_albedo=atm_albedo,
@@ -780,14 +963,21 @@ def process(src: Path, workdir: Path, *, ingest: str = "rdr", allow_uncalibrated
         timed("cam2map", step_cam2map, p, env, map_template)
         applied = timed("crop", step_crop, p, env, None if map_template else crop_bbox)
         man.data["params"]["crop_bbox_applied"] = applied
-        timed("canonical", step_canonical, p, env, ingest)
+        canon = timed("canonical", step_canonical, p, env, ingest, applied is not None)
         timed("pad_bands", pad_to_ten_bands, p.canonical)
+        icpt = timed("intercept_qa", lambda: {"lev2": additive_intercept(p.lev2),
+                                              "canonical": additive_intercept(p.canonical)})
         timed("units_gate_canonical", units_gate, p.canonical, *index_t, gate_tol)
         timed("atm_correct", step_atm, p, env, atm_minlat, atm_maxlat, atm_albedo)
         if atm_mode == "regional":
             timed("emissivity", step_emissivity, p, env)
             timed("regional_atm", step_regional_atm, p, atm_window_deg, atm_min_footprints, atm_height_km)
         qa = timed("qa", step_qa, p)
+        high = {f: r for f, r in icpt["canonical"]["ratio"].items() if 4 <= f <= 8 and r >= 0.01}
+        if high:
+            qa["warnings"].append(f"additive-radiance intercept >= 0.01 in filters {high}")
+        if canon.get("arc_applied") is False:
+            qa["warnings"].append("arc() found no usable 50x50 boxes; constant radiance not removed")
         man.data["qa"] = qa
         timed("georef", step_georef, p, qa.get("surf_shape"))
         if not keep_intermediates:

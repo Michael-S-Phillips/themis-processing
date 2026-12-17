@@ -16,6 +16,9 @@
 #include <time.h>
 #include "parser.h"
 #include "io_loadmod.h"
+/* davinci's system.h defines min/max as macros; libstdc++ headers (Linux) fail to parse with them set (2026-12-16) */
+#undef min
+#undef max
 /* #include "dvio.h" */
 /* ISIS3 API includes */
 #include "Cube.h"
