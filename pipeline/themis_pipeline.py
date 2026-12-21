@@ -466,9 +466,11 @@ ASU_LIBRARY_SOURCE = 'source("/themis/lib/dav_lib/library/library_mars.dvrc")'
 
 
 UDDW_CALL = "work=uddw(opt.from,"
+RECTIFY_CALL = "data.cube=thm.rectify(data.cube,null=-32768)"
 
 
-def runbook_script(renv: dict, name: str, workdir: Path, stage_rdr: Path | None = None) -> Path:
+def runbook_script(renv: dict, name: str, workdir: Path, stage_rdr: Path | None = None,
+                   rectified: Path | None = None) -> Path:
     """Local copy of a runbook script that loads the portable davinci library.
 
     thm_pre/post_process.dv start with source() of ASU's internal library_mars.dvrc
@@ -479,8 +481,10 @@ def runbook_script(renv: dict, name: str, workdir: Path, stage_rdr: Path | None 
     stage_rdr (thm_pre_process.dv only): a local copy of the scene's RDR. uddw(http=1) downloads the
     RDR to $TMPDIR/<id>RDR.QUB only if that file does not exist, and davinci's $TMPDIR is a new
     dv_<pid> folder per process, so one line copying the local RDR there is inserted before the uddw
-    call. The scene id still goes to uddw, so its database lookups are unchanged. Nothing else in
-    the script is changed.
+    call. The scene id still goes to uddw, so its database lookups are unchanged.
+
+    rectified (thm_post_process.dv only): an HDF5 file written by camera_rectify.write_struct, loaded in place of
+    thm.rectify()'s result. Nothing else in the script is changed.
     """
     src = Path(renv.get("DV_LIB", "")) / "bin" / name
     if not src.exists():
@@ -496,6 +500,10 @@ def runbook_script(renv: dict, name: str, workdir: Path, stage_rdr: Path | None 
             raise PipelineError("env", f"cannot stage an RDR path containing a quote: {stage_rdr}")
         stage = f"system(\"cp '{stage_rdr}' '\"+$TMPDIR+\"/\"+opt.from+\"RDR.QUB'\")\n"
         txt = txt.replace(UDDW_CALL, stage + UDDW_CALL, 1)
+    if rectified is not None:
+        if txt.count(RECTIFY_CALL) != 1:
+            raise PipelineError("env", f"{src}: expected thm.rectify call not found; cannot load {rectified.name}")
+        txt = txt.replace(RECTIFY_CALL, f'data.cube=load("{rectified}")')
     out = workdir / f"_{name}"
     out.write_text(txt)
     return out
@@ -619,13 +627,32 @@ def ensure_lev2full(p: Paths, env: dict) -> str:
     return "reprojected"
 
 
+def camera_rectified(p: Paths, src: Path, env: dict) -> tuple[Path, list[float], float]:
+    """`src` rectified at the camera model's row tilt at mid-strip. Returns (HDF5 file, tilts top to bottom, tilt used)."""
+    import camera_rectify as cr
+    try:
+        tilts = cr.camera_tilt(p.lev1, src, env)
+        angle = tilts[len(tilts) // 2]
+        cube = np.stack([read_isis_band(src, b + 1) for b in range(len(cube_filters(src)))]).astype(np.float32)
+        cube = np.where(np.isfinite(cube) & (cube > -1), cube, np.float32(cr.NULL))   # thm_post_process.dv's null rule
+        out = p.f("_rectified.h5")
+        cr.write_struct(out, cr.rectify(cube, angle))
+    except ValueError as e:
+        raise PipelineError("post_process_failed", f"rectify at the camera tilt: {e}") from e
+    return out, tilts, angle
+
+
 def step_canonical(p: Paths, env: dict, mode: str, cropped: bool = False) -> dict:
     """<id>.cub = radiance cube read by themis_correct. RDR mode: exact copy, no scaling.
 
     Runbook mode (2.2.0): thm_post_process.dv (rectify -> deplaid -> arc -> destreak) runs on the full
     projected strip, because rectify needs the strip's edges and corners, and its output is cropped to the
     lev2 grid by pixel offset. Gates: failure messages in the davinci output, an output equal to the input
-    in bands 3-9, or a grid different from the lev2 fail the scene as post_process_failed / grid_mismatch."""
+    in bands 3-9, or a grid different from the lev2 fail the scene as post_process_failed / grid_mismatch.
+
+    thm.rectify() returns a zero angle for strips whose rows tilt the other way (camera_rectify.py). Those scenes,
+    and only those, are rectified at the camera model's tilt instead; the remaining steps are unchanged. Recorded
+    in the manifest as rectify = "camera" (otherwise "corners") with the angle."""
     if p.canonical.exists():
         return {"status": "exists"}
     tmp = p.f(".canon.partial.cub")
@@ -643,6 +670,19 @@ def step_canonical(p: Paths, env: dict, mode: str, cropped: bool = False) -> dic
     out = run(["davinci", "-q", "-f", str(runbook_script(renv, "thm_post_process.dv", p.workdir)),
                f"from={src}", f"to={p.ppfull}"], renv, cwd=p.workdir, check=False)
     errs = post_process_errors(out)
+    rect = {"rectify": "corners"}
+    if "Cannot rectify" in errs:
+        h5, tilts, angle = camera_rectified(p, src, env)
+        rect = {"rectify": "camera", "rectify_angle": round(angle, 3), "camera_tilts": [round(t, 3) for t in tilts]}
+        log.warning("thm.rectify found a zero tilt; using the camera tilt %.2f deg", angle)
+        p.ppfull.unlink(missing_ok=True)
+        try:
+            out = run(["davinci", "-q", "-f",
+                       str(runbook_script(renv, "thm_post_process.dv", p.workdir, rectified=h5)),
+                       f"from={src}", f"to={p.ppfull}"], renv, cwd=p.workdir, check=False)
+        finally:
+            h5.unlink(missing_ok=True)
+        errs = post_process_errors(out)
     if errs:
         raise PipelineError("post_process_failed", f"thm_post_process.dv on {src.name}: {errs}")
     if "__returncode__=0" not in out or not p.ppfull.exists():
@@ -669,7 +709,7 @@ def step_canonical(p: Paths, env: dict, mode: str, cropped: bool = False) -> dic
     # of the method as published, but the additive radiance stays in: recorded here and as a QA warning.
     arc_applied = "Unable to attempt automatic correction" not in out
     return {"status": "done", "source": src.name, "offset": list(offset) if offset else None, "removed_fraction": frac,
-            "arc_applied": arc_applied}
+            "arc_applied": arc_applied, **rect}
 
 
 TES_SERVICE = "http://app-davinci.mars.asu.edu/Davinci/PSQLQueryTool"
@@ -771,14 +811,17 @@ def tes_hdf_ok(path: Path) -> bool:
 
 def step_atm(p: Paths, env: dict, minlat: float, maxlat: float, albedo: float) -> dict:
     """TES overlay + themis_correct. If a trimmed latitude window (anything but -90..90) leaves fewer than
-    MIN_ATM_FOOTPRINTS footprints and no _tes.hdf, retry once over the whole image outline (the overlay's
-    ST_contains already limits footprints to the image). Added 2026-12-02: I33195002 and I34767005 have
-    39 and 21 footprints over the outline but 3 and 4 inside the batch's 0.5° end margins, and failed
-    as atm_empty."""
+    MIN_ATM_FOOTPRINTS footprints, retry once over the whole image outline (the overlay's ST_contains
+    already limits footprints to the image). Added 2026-12-02: I33195002 and I34767005 have 39 and 21
+    footprints over the outline but 3 and 4 inside the batch's 0.5° end margins, and failed as atm_empty.
+    Fixed 2026-12-17: the retry also required tes_hdf_ok() to fail, which a file with 1-4 footprints passes
+    since the content check of 2026-12-03, so those scenes failed again (I33195002, I34767005, I48983003)."""
     res = _step_atm_once(p, env, minlat, maxlat, albedo)
     if res.get("retry_full_outline"):
         log.info("%s: %s TES footprints in lat %.3f..%.3f; retrying over the full outline",
                  p.stem, res.get("n_tes_footprints"), minlat, maxlat)
+        for f in (p.tes_hdf, p.tesover):             # else the retry would reuse the trimmed run's files
+            f.unlink(missing_ok=True)
         full = _step_atm_once(p, env, -90.0, 90.0, albedo, allow_retry=False)
         full["lat_window"] = f"full outline (trimmed {minlat:.3f}..{maxlat:.3f} gave {res.get('n_tes_footprints')})"
         return full
@@ -807,8 +850,7 @@ def _step_atm_once(p: Paths, env: dict, minlat: float, maxlat: float, albedo: fl
         raise PipelineError("tes_query_failed", "themis_tes_overlay returned null (ASU TES service?)")
     empty = bool(re.search(r"no TES footprints overlap", out)) or info["n_tes_footprints"] == 0
     trimmed = (minlat, maxlat) != (-90.0, 90.0)
-    if allow_retry and trimmed and (info["n_tes_footprints"] or 0) < MIN_ATM_FOOTPRINTS and \
-            not tes_hdf_ok(p.tes_hdf):
+    if allow_retry and trimmed and (info["n_tes_footprints"] or 0) < MIN_ATM_FOOTPRINTS:
         return dict(info, retry_full_outline=True)
     ok = tes_hdf_ok(p.tes_hdf)
     if empty or not ok:

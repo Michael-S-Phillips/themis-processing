@@ -205,6 +205,109 @@ def test_intercept_recovers_additive(d: Path):
     assert abs(r["ratio"][9]) < 0.005, r
 
 
+# ----------------------------------------------------------------------------- footprint retry
+def test_retry_full_outline_with_readable_hdf(d):
+    """3 footprints in the trimmed window leave a readable _tes.hdf (I34767005, I48983003, I33195002): the scene
+    must still be retried over the full outline, and the retry must not reuse the trimmed run's files."""
+    p = tp.Paths(d / "I00000001.QUB", d, "I00000001"); calls = []
+
+    def fake_run(cmd, env, **kw):
+        lat = [c for c in cmd if c.startswith("minlat=")][0]
+        assert not p.tes_hdf.exists() and not p.tesover.exists(), "old files reused"
+        calls.append(lat); p.tes_hdf.write_text("x"); p.tesover.write_text("x")
+        return f"TES footprints overlapping image: {21 if lat == 'minlat=-90.0' else 3}"
+    keep = tp.run, tp.tes_service_up, tp.tes_hdf_ok
+    tp.run, tp.tes_service_up, tp.tes_hdf_ok = fake_run, lambda *a, **k: True, lambda f: f.exists()
+    try:
+        r = tp.step_atm(p, {}, -28.0, -27.2, 0.25)
+    finally:
+        tp.run, tp.tes_service_up, tp.tes_hdf_ok = keep
+    assert calls == ["minlat=-28.0", "minlat=-90.0"], calls
+    assert r["n_tes_footprints"] == 21 and "full outline" in r["lat_window"], r
+
+
+# ----------------------------------------------------------------------------- rectify at the camera tilt
+def _strip(tilt_deg, lean, nl=420, w=120, nb=3):
+    """Synthetic strip: rows tilted by tilt_deg, side edges leaning by `lean` px per row; value = scan-line number."""
+    t = np.tan(np.radians(tilt_deg)); ns = int(w + abs(lean) * nl + 20); ny = int(nl + abs(t) * ns + 20)
+    yy, xx = np.mgrid[0:ny, 0:ns].astype(float)
+    x0 = 10 + (abs(lean) * nl if lean < 0 else 0); y0 = 10 + (abs(t) * ns if t < 0 else 0)
+    line = (yy - y0) - t * (xx - x0); samp = (xx - x0) - lean * line
+    ok = (line >= 0) & (line < nl) & (samp >= 0) & (samp < w)
+    return np.where(ok, 1 + np.floor(line), -32768).astype("f4")[None].repeat(nb, 0)
+
+
+def test_rectify_makes_rows_flat(d):
+    """Either sign of tilt, including the geometry thm.rectify cannot solve (tilt and lean both negative)."""
+    import camera_rectify as cr
+    for tilt, lean in ((4.0, -0.13), (-8.5, -0.13), (-8.5, 0.13)):
+        r = cr.rectify(_strip(tilt, lean), tilt)
+        v = np.where(r["data"][0] == -32768, np.nan, r["data"][0])[40:-40]
+        v = v[np.isfinite(v).sum(1) > 50]
+        spread = np.nanmax(v, 1) - np.nanmin(v, 1)
+        assert len(v) > 250 and np.median(spread) <= 1 and spread.max() <= 2, (tilt, lean, len(v), spread.max())
+        assert abs(r["data"].shape[2] - 120) < 25, r["data"].shape
+
+
+def test_rectify_rejects_zero_tilt(d):
+    import camera_rectify as cr
+    try:
+        cr.rectify(_strip(4.0, -0.13), 0.0)
+    except ValueError:
+        return
+    raise AssertionError("zero tilt accepted")
+
+
+def test_tilt_from_ends_sign(d):
+    import camera_rectify as cr
+    t = cr.tilt_from_ends([[0, 100], [100, 0]], [[10, 0], [0, 10]])
+    assert np.allclose(t, [-np.degrees(np.arctan(0.1))] * 2), t
+
+
+def _canonical_case(d, outputs):
+    """step_canonical with davinci faked: outputs[i] = log text of run i. Returns (result or error, scripts)."""
+    import camera_rectify as cr
+    p = tp.Paths.build(Path("I15912002"), d); scripts = []
+    data = np.full((10, 6, 8), 1e-3, "f4")
+    for f in (p.lev2, p.lev2full):
+        _cube(f, data)
+    p.lev1.write_text("x")
+
+    def fake_run(cmd, env, **kw):
+        if cmd[0] != "davinci":
+            raise AssertionError(cmd)
+        scripts.append(Path(cmd[3]).read_text()); _cube(p.ppfull, data * 0.9); return outputs[len(scripts) - 1]
+    lib = d / "lib"; (lib / "bin").mkdir(parents=True)
+    (lib / "bin" / "thm_post_process.dv").write_text(tp.ASU_LIBRARY_SOURCE + "\n" + tp.RECTIFY_CALL + "\n")
+    keep = tp.run, tp.runbook_env, tp.crop_by_offset, cr.camera_tilt, cr.rectify
+    tp.run, tp.runbook_env = fake_run, lambda e: {"DV_LIB": str(lib)}
+    tp.crop_by_offset = lambda src, dst, *a: dst.write_bytes(src.read_bytes())
+    cr.camera_tilt = lambda *a, **k: [-8.6, -8.5, -8.4, -8.3, -8.2]
+    cr.rectify = lambda cube, ang: {"data": cube, "leftedge": np.zeros(cube.shape[1], int), "width": cube.shape[2], "angle": ang}
+    try:
+        return tp.step_canonical(p, {}, "runbook", cropped=True), scripts, p
+    except tp.PipelineError as e:
+        return e, scripts, p
+    finally:
+        tp.run, tp.runbook_env, tp.crop_by_offset, cr.camera_tilt, cr.rectify = keep
+
+
+def test_camera_tilt_only_after_zero_angle(d):
+    ok, bad = "__returncode__=0", "Total y_shear angle is zero.  Cannot rectify.\nnot a struct\n__returncode__=0"
+    for k in "abcd":
+        (d / k).mkdir()
+    r, scripts, _ = _canonical_case(d / "a", [ok])
+    assert len(scripts) == 1 and tp.RECTIFY_CALL in scripts[0] and r["rectify"] == "corners", r
+    r, scripts, p = _canonical_case(d / "b", [bad, ok])
+    assert len(scripts) == 2 and tp.RECTIFY_CALL not in scripts[1] and "load(" in scripts[1], scripts
+    assert r["rectify"] == "camera" and r["rectify_angle"] == -8.4, r
+    assert not list(p.workdir.glob("*rectified*")), "temporary struct left behind"
+    r, scripts, _ = _canonical_case(d / "c", [bad, bad])
+    assert r.status == "post_process_failed" and len(scripts) == 2, r
+    r, scripts, _ = _canonical_case(d / "d", ["Cannot find the corners\n__returncode__=0", ok])
+    assert r.status == "post_process_failed" and len(scripts) == 1, "only the zero-angle failure is retried"
+
+
 # ----------------------------------------------------------------------------- real cubes
 def check_real(d: Path):
     """Offset crop of the post-processed full strip equals the maptrim crop of the same cube (I42367003)."""
